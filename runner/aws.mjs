@@ -28,7 +28,7 @@ if (cmd === 'put') {
   // Print one Secrets Manager secret string (used by harnesses that need an API key).
   // The SDK is installed only by harnesses that use this, so it is imported lazily.
   const { SecretsManagerClient, GetSecretValueCommand } = await import('@aws-sdk/client-secrets-manager');
-  const sm = new SecretsManagerClient({ region: env.BENCH_REGION });
+  const sm = new SecretsManagerClient({ region: env.BENCH_SECRET_REGION || env.BENCH_REGION });
   // "<id>:<STAGE>" picks a version stage (e.g. bench/kiro-api-key:KEY1); plain "<id>" is AWSCURRENT.
   const [id, stage] = a.split(':');
   const r = await sm.send(new GetSecretValueCommand({ SecretId: id, ...(stage ? { VersionStage: stage } : {}) }));

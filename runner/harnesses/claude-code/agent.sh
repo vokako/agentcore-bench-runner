@@ -18,6 +18,7 @@ EFFORT_ARG=""; [ -n "$BENCH_EFFORT" ] && EFFORT_ARG="--effort $BENCH_EFFORT"
 # stream-json emits one event per message as it happens, so token usage survives a timeout kill;
 # `--output-format json` prints a single result object only when the run ends.
 # usage.sh (run by trial.sh however the agent ended) turns /bench/agent.jsonl into /bench/usage.json.
-claude -p "$(cat /bench/instruction.md)" --permission-mode bypassPermissions $EFFORT_ARG \
-  --output-format stream-json --verbose < /dev/null > /bench/agent.jsonl
+# The prompt goes in on stdin: an instruction that starts with "-" would be parsed as an option.
+claude -p --permission-mode bypassPermissions $EFFORT_ARG \
+  --output-format stream-json --verbose < /bench/instruction.md > /bench/agent.jsonl
 exit $?

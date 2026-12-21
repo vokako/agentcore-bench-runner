@@ -8,7 +8,7 @@ import boto3
 # Harness-level throttling only. A broad "429|throttl|rate limit" match hits task content
 # (numbers, HTTP headers, third-party APIs the agent calls), so match the service messages.
 PAT = re.compile(r"request was throttled by the service|ThrottlingException|TooManyRequestsException"
-                 r"|Too many requests, please wait", re.I)
+                 r"|Too many requests, please wait|ClientThrottleError|faster than your rate limit allows", re.I)
 s3 = boto3.client("s3", region_name="us-east-2")
 
 
@@ -33,7 +33,7 @@ if "--json" in args:
 found = []
 for run in args:
     rows = [json.loads(l) for l in open(f"{run}/results.jsonl")]
-    bad = [r for r in rows if (r.get("summary") or {}).get("reward") != 1]
+    bad = [r for r in rows if r.get("results") and (r.get("summary") or {}).get("reward") != 1]
     with ThreadPoolExecutor(16) as ex:
         hits = [(r, snip) for r, snip in ex.map(check, bad) if snip]
     name = run.rstrip("/").split("/")[-1]

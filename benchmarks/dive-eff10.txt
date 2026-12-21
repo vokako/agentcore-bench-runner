@@ -1,0 +1,13 @@
+# Deep-dive set 2: both sides usually pass, but cost or agent time differs by 2x or more.
+# GPT cheaper and faster
+password-recovery
+cobol-modernization
+modernize-scientific-stack
+write-compressor
+overfull-hbox
+# Claude cheaper or faster
+build-pmars
+fix-code-vulnerability
+sqlite-with-gcov
+dna-assembly
+sparql-university

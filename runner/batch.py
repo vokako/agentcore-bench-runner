@@ -10,6 +10,10 @@ task whose image is missing, that fails to start, or that never finishes is reco
 with the reason and the batch goes on. Output in --out:
     results.jsonl   one line per task as it settles (submit record + summary.json, or the failure)
     summary.md      table of reward, timings and errors
+    jobs            trials in flight at a time; read again before each submit, so editing
+                    it changes the concurrency of a running batch (e.g. lower it on throttling)
+--task-image NAME=TEMPLATE and --task-config NAME=CONFIG override the image / config file
+for one task (split images, a larger capacity provider).
 """
 import argparse
 import calendar
@@ -21,7 +25,7 @@ import threading
 import time
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bench  # noqa: E402
@@ -49,10 +53,30 @@ def read_json(s3, bucket, key):
         body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
     except ClientError:
         return None
+    except BotoCoreError:  # transient network error (e.g. ConnectionClosedError): try again next poll
+        return None
     try:
         return json.loads(body)
     except ValueError:
         return {"error": f"unreadable {key.rsplit('/', 1)[-1]} ({len(body)} bytes)"}
+
+
+def keepalive(cfg, row):
+    """One no-op call on the trial's session, so the instance does not count as idle.
+
+    Config "keepalive_s": with it, the capacity provider's idleInstanceTimeout only has to cover
+    the gap between calls, not the whole trial, and instances left idle after a trial are freed
+    sooner. A call that reaches a session trial.sh has already stopped starts a new empty one
+    (docs/limitations.md); that one is stopped again at once."""
+    data = boto3.client("bedrock-agentcore", region_name=cfg["region"])
+    try:
+        _, out = bench.run_command(data, row["runtime_arn"], row["session_id"],
+                                   "test -f /bench/env && echo alive || echo fresh", timeout=60, tries=3)
+        if "fresh" in out:
+            data.stop_runtime_session(agentRuntimeArn=row["runtime_arn"], runtimeSessionId=row["session_id"],
+                                      qualifier="DEFAULT")
+    except Exception:  # noqa: BLE001 -- best effort; the next poll tries again
+        pass
 
 
 def wait_one(cfg, row, deadline_s, margin):
@@ -60,12 +84,16 @@ def wait_one(cfg, row, deadline_s, margin):
     s3 = boto3.client("s3", region_name=cfg["results_region"])
     bucket = cfg["results_bucket"]
     prefix = row["results"].split(f"s3://{bucket}/", 1)[1].rstrip("/")
-    start = time.time()
+    start = last_call = time.time()
     while True:
         summary = read_json(s3, bucket, f"{prefix}/summary.json")
         if summary is not None:
             return {**row, "status": "done", "summary": summary}
         status = read_json(s3, bucket, f"{prefix}/status.json") or {}
+        ka = cfg.get("keepalive_s")
+        if ka and row.get("runtime_arn") and time.time() - last_call >= ka and status.get("phase") != "uploading":
+            keepalive(cfg, row)
+            last_call = time.time()
         updated = status.get("updated")
         if updated and time.time() - calendar.timegm(time.strptime(updated, "%Y-%m-%dT%H:%M:%SZ")) > LOST_S:
             return {**row, "status": "lost",
@@ -76,8 +104,35 @@ def wait_one(cfg, row, deadline_s, margin):
         time.sleep(30)
 
 
-def run_one(cfg, mode, task_dir, image, margin, log):
+class Limiter:
+    """At most int(<file>) trials in flight; the file is re-read while waiting for a slot."""
+
+    def __init__(self, path):
+        self.path, self.n, self.cv = path, 0, threading.Condition()
+
+    def limit(self):
+        try:
+            return max(1, int(open(self.path).read().strip()))
+        except (OSError, ValueError):
+            return 1
+
+    def __enter__(self):
+        with self.cv:
+            while self.n >= self.limit():
+                self.cv.wait(15)
+            self.n += 1
+
+    def __exit__(self, *exc):
+        with self.cv:
+            self.n -= 1
+            self.cv.notify_all()
+
+
+def run_one(cfg, mode, task_dir, image, margin, log, limiter=None):
     """Submit one trial and wait for it. Never raises: every outcome becomes a row."""
+    if limiter is not None:
+        with limiter:
+            return run_one(cfg, mode, task_dir, image, margin, log)
     row = submit_one(cfg, mode, task_dir, image)
     log(f"[submit] {row['task']}: {row['status']} {row.get('error', '')[:200]}")
     if row["status"] == "submitted":
@@ -123,11 +178,19 @@ def main():
     ap.add_argument("--model", help="model / inference profile for the harness")
     ap.add_argument("--effort", help="reasoning effort passed to the harness (e.g. high)")
     ap.add_argument("--model-region", help="region the harness calls the model in")
+    ap.add_argument("--task-image", action="append", default=[], metavar="NAME=TEMPLATE")
+    ap.add_argument("--task-config", action="append", default=[], metavar="NAME=CONFIG")
     ap.add_argument("tasks", nargs="+", help="Harbor task directories")
     args = ap.parse_args()
-    cfg = json.load(open(args.config))
-    cfg.setdefault("results_region", cfg["region"])
-    cfg["harness"], cfg["model"], cfg["model_region"], cfg["effort"] = args.harness, args.model, args.model_region, args.effort
+
+    def load_cfg(path):
+        c = json.load(open(path))
+        c.setdefault("results_region", c["region"])
+        c["harness"], c["model"], c["model_region"], c["effort"] = args.harness, args.model, args.model_region, args.effort
+        return c
+    cfg = load_cfg(args.config)
+    task_image = dict(x.split("=", 1) for x in args.task_image)
+    task_cfg = {k: load_cfg(v) for k, v in (x.split("=", 1) for x in args.task_config)}
     bench.harness_dir(args.harness)  # fail fast on an unknown harness
     os.makedirs(args.out, exist_ok=True)
 
@@ -139,14 +202,25 @@ def main():
             print(time.strftime("%H:%M:%S"), msg, flush=True)
 
     # --jobs trials are in flight at a time; each worker submits, waits, then takes the next.
+    jobs_file = os.path.join(args.out, "jobs")
+    if not os.path.exists(jobs_file):
+        open(jobs_file, "w").write(f"{args.jobs}\n")
+    limiter = Limiter(jobs_file)
     rows = []
-    with cf.ThreadPoolExecutor(args.jobs) as pool:
-        futs = [pool.submit(run_one, cfg, args.mode, d,
-                            args.image.format(task=os.path.basename(os.path.normpath(d))),
-                            args.margin, log)
+    name = lambda d: os.path.basename(os.path.normpath(d))  # noqa: E731
+    with cf.ThreadPoolExecutor(max(len(args.tasks), 1)) as pool:
+        futs = [pool.submit(run_one, task_cfg.get(name(d), cfg), args.mode, d,
+                            task_image.get(name(d), args.image).format(task=name(d)),
+                            args.margin, log, limiter)
                 for d in args.tasks]
+        name_of = {f: os.path.basename(os.path.normpath(d)) for d, f in zip(args.tasks, futs)}
         for f in cf.as_completed(futs):
-            row = f.result()
+            try:
+                row = f.result()
+            except Exception as exc:  # noqa: BLE001 -- one broken worker must not stop the batch
+                row = {"task": name_of[f], "mode": args.mode, "status": "runner-error",
+                       "error": f"{type(exc).__name__}: {exc}"[-600:]}
+                log(f"[error]  {row['task']}: {row['error'][:200]}")
             rows.append(row)
             with lock:
                 out.write(json.dumps(row) + "\n"); out.flush()

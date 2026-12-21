@@ -68,6 +68,9 @@ def load_task(task_dir):
         "workdir": workdir or "/",
         "agent_timeout": int(cfg.get("agent", {}).get("timeout_sec", 3600)),
         "verifier_timeout": int(cfg.get("verifier", {}).get("timeout_sec", 900)),
+        # Harbor's Docker environment enforces cpus and memory_mb as container limits.
+        "cpus": cfg.get("environment", {}).get("cpus"),
+        "memory_mb": cfg.get("environment", {}).get("memory_mb"),
     }
 
 
@@ -85,6 +88,11 @@ class Sandbox:
         self.cp = boto3.client("bedrock-agentcore-control", region_name=cfg["region"], config=CTRL)
         # An Instances runtime is bound to its capacity provider, so that is part of its identity.
         key = f"{mode}|{image}" + (f"|{cfg['capacity_provider_arn']}" if mode == "instances" else "")
+        # PRIVILEGED runtimes get their own name: a session keeps the mode it started with,
+        # so a standard runtime must never be reused for a privileged trial or the reverse.
+        self.privilege = (cfg.get("privilege_mode") or "STANDARD").upper() if mode == "instances" else None
+        if self.privilege and self.privilege != "STANDARD":
+            key += f"|{self.privilege}"
         digest = hashlib.sha1(key.encode()).hexdigest()[:10]
         self.name = f"{PREFIX}{mode}_{digest}"
         self.id = self.arn = None
@@ -142,7 +150,12 @@ class Sandbox:
                 agentRuntimeArtifact={"containerConfiguration": {"containerUri": self.image}},
                 roleArn=self.cfg["execution_role_arn"],
                 protocolConfiguration={"serverProtocol": "HTTP"},
-                capacityProviderConfiguration={"capacityProviderArn": self.cfg["capacity_provider_arn"]},
+                capacityProviderConfiguration={
+                    "capacityProviderArn": self.cfg["capacity_provider_arn"],
+                    # STANDARD: no Linux capabilities, seccomp, user namespace (the default).
+                    # PRIVILEGED: like `docker run --privileged`; needed for apt/chown/chroot and nested docker.
+                    "operatingSystemConfiguration": {"linux": {"privilegeMode": self.privilege or "STANDARD"}},
+                },
                 lifecycleConfiguration=self.lifecycle(),
             )
             self.id, self.arn = r["agentRuntimeId"], r["agentRuntimeArn"]
@@ -231,6 +244,10 @@ def check_capacity_provider(cfg, trial_s):
         got = cp.get_capacity_provider(capacityProviderId=arn.rsplit("/", 1)[1])
         life = got["computeConfiguration"]["ec2Configuration"].get("lifecycleConfiguration") or {}
         _CP_IDLE[arn] = life.get("idleInstanceTimeout", 900)
+    # With batch.py's keepalive (config "keepalive_s") the instance sees a call every keepalive_s,
+    # so the idle timeout only has to outlast that gap plus one call's latency.
+    if cfg.get("keepalive_s"):
+        trial_s = cfg["keepalive_s"] + 25
     if _CP_IDLE[arn] < trial_s:
         raise SystemExit(f"capacity provider idleInstanceTimeout={_CP_IDLE[arn]}s is shorter than this "
                          f"trial's agent+verifier timeouts ({trial_s}s): the instance would be terminated "
@@ -329,7 +346,19 @@ def submit(cfg, mode, task_dir, image, harness="claude-code", model=None, model_
         # BENCH_AGENT_TIMEOUT_OVERRIDE shortens the agent timeout (e.g. to test timeout handling).
         "BENCH_AGENT_TIMEOUT": os.environ.get("BENCH_AGENT_TIMEOUT_OVERRIDE") or str(task["agent_timeout"]),
         "BENCH_VERIFIER_TIMEOUT": str(task["verifier_timeout"]),
+        "BENCH_PRIVILEGE_MODE": sandbox.privilege or "",
     }
+    # Opt-in (config "enforce_task_resources": true): trial.sh puts agent + verifier in a cgroup
+    # limited to the task's cpus / memory_mb, as Harbor's Docker environment does (PRIVILEGED only).
+    if cfg.get("enforce_task_resources"):
+        env["BENCH_HARBOR_SPEC"] = "1"
+        env["BENCH_CPUS"] = str(task["cpus"] or "")
+        env["BENCH_MEMORY_MB"] = str(task["memory_mb"] or "")
+    if cfg.get("secret_region"):  # Secrets Manager region when the secrets live outside cfg["region"]
+        env["BENCH_SECRET_REGION"] = cfg["secret_region"]
+    for k in ("BENCH_GATEWAY_URL", "BENCH_GATEWAY_SECRET"):  # claude-code-gateway harness only
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     if os.environ.get("BENCH_KIRO_SECRET"):  # secret name, optionally "<id>:<STAGE>" (kiro-cli only)
         env["BENCH_KIRO_SECRET"] = os.environ["BENCH_KIRO_SECRET"]
     # Optional steering / system-prompt file for the harness (kiro-cli: installed as global steering).
@@ -362,7 +391,7 @@ def submit(cfg, mode, task_dir, image, harness="claude-code", model=None, model_
     record = {"run_id": run_id, "task": task["name"], "mode": mode, "image": image,
               "harness": harness, "harness_version": harness_version,
               "model": env["BENCH_MODEL"], "effort": env["BENCH_EFFORT"], "steering": steering,
-              "image_bytes": image_bytes, "sandbox": sandbox.name, "sandbox_reused": reused, "session_id": session_id,
+              "image_bytes": image_bytes, "sandbox": sandbox.name, "runtime_arn": sandbox.arn, "sandbox_reused": reused, "privilege_mode": sandbox.privilege, "session_id": session_id,
               "timings_s": {"sandbox": round(t_sandbox, 1), "install": round(t_install, 1)},
               "results": f"s3://{cfg['results_bucket']}/{run_prefix}/",
               "submitted": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

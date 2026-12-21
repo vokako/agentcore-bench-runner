@@ -23,3 +23,6 @@ kiro-gpt56sol     kiro-cli     gpt-5.6-sol
 kiro-gpt56terra   kiro-cli     gpt-5.6-terra
 kimicode-k3       kimi-code    global.moonshotai.kimi-k3
 kiro-kimik3       kiro-cli     kimi-k3
+codex-gpt62sol    codex        global.openai.gpt-6.2-sol
+codex-gpt62astra  codex        global.openai.gpt-6.2-astra
+codex-gpt6astra   codex        global.openai.gpt-6-astra

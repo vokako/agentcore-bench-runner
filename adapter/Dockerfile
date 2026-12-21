@@ -8,9 +8,14 @@
 #                                             download even when the image has no
 #                                             curl/wget/python3
 #   curl + ca-certificates (only if missing)  test scripts commonly apt-get these at grading
-#                                             time; on Instances the runtime has no Linux
-#                                             capabilities, so packages go in at build time
+#                                             time; on Instances STANDARD mode the runtime has
+#                                             no Linux capabilities, so packages go in at
+#                                             build time (harmless in PRIVILEGED mode)
 #   APT_PACKAGES="pkg ..." adds more packages the same way.
+#   If the install fails on a dead mirror (e.g. bullseye-security packages removed from
+#   deb.debian.org) and the image ships the commented snapshot.debian.org lines that the
+#   official Debian images carry, apt is switched to that snapshot and the install retried.
+#   The switch stays in the image so grading-time apt-get uses the same working sources.
 #   The image's own ENTRYPOINT/CMD are kept (the microVM harness manages the session).
 #
 # Final stage (Instances) adds /opt/bench/entry.sh: keeps the container alive and
@@ -23,7 +28,16 @@ ARG APT_PACKAGES=""
 RUN if command -v apt-get >/dev/null 2>&1; then \
       pkgs="$APT_PACKAGES"; command -v curl >/dev/null 2>&1 || pkgs="$pkgs curl ca-certificates"; \
       if [ -n "$(echo $pkgs)" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends $pkgs && rm -rf /var/lib/apt/lists/*; \
+        if ! { apt-get update && apt-get install -y --no-install-recommends $pkgs; }; then \
+          srcs=$(grep -ls '^# deb http://snapshot.debian.org' /etc/apt/sources.list /etc/apt/sources.list.d/*.list); \
+          [ -n "$srcs" ] || exit 1; \
+          echo "apt install failed; switching to snapshot.debian.org in: $srcs"; \
+          sed -i -e 's|^deb http://deb.debian.org|# bench-dead-mirror deb http://deb.debian.org|' \
+                 -e 's|^# deb http://snapshot.debian.org|deb http://snapshot.debian.org|' $srcs; \
+          echo 'Acquire::Check-Valid-Until "false";' > /etc/apt/apt.conf.d/99-bench-snapshot; \
+          apt-get update && apt-get install -y --no-install-recommends $pkgs || exit 1; \
+        fi; \
+        rm -rf /var/lib/apt/lists/*; \
       fi; \
     fi
 COPY --from=bb /bin/busybox /opt/bench/busybox

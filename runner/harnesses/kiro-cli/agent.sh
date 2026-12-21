@@ -25,11 +25,13 @@ ARGS="--trust-all-tools --agent benchmark"
 # kept, in /bench/kiro-metering.log. --line-buffered: lines are on disk as they arrive, kill or not.
 METER_FIFO=/bench/.kiro-trace.fifo
 rm -f "$METER_FIFO"; mkfifo "$METER_FIFO"
-grep --line-buffered -a -E 'MeteringEvent \{ usage|model selected' < "$METER_FIFO" > /bench/kiro-metering.log &
+# 2.x logs "MeteringEvent { usage: Some(x), unit: Some("credit") ..."; 3.x "MeteringEvent { request_id: .., model: .., usage: x, unit: "credit" ...".
+grep --line-buffered -a -E 'MeteringEvent \{|model selected' < "$METER_FIFO" > /bench/kiro-metering.log &
 METER_PID=$!
 export KIRO_LOG_LEVEL=trace KIRO_CHAT_LOG_FILE="$METER_FIFO"
 # stream-json: ACP events as JSON Lines; per-turn credits (metadata.meteringUsage) are kept as a cross-check.
-kiro-cli chat --output-format stream-json $ARGS "$(cat /bench/instruction.md)" < /dev/null > /bench/agent.jsonl
+# "--" ends the options: an instruction that starts with "-" (pytorch-model-recovery) would be parsed as one.
+kiro-cli chat --output-format stream-json $ARGS -- "$(cat /bench/instruction.md)" < /dev/null > /bench/agent.jsonl
 CODE=$?
 # kiro closing the FIFO ends grep; bounded wait in case a child still holds it open.
 for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 $METER_PID 2>/dev/null || break; sleep 0.5; done

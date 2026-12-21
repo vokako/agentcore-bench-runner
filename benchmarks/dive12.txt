@@ -1,0 +1,15 @@
+# Deep-dive set: tasks where GPT and Claude pass rates differed most in the 50-task sweep.
+# GPT-favored
+adaptive-rejection-sampler
+crack-7z-hash
+extract-moves-from-video
+chess-best-move
+make-mips-interpreter
+dna-insert
+# Claude-favored
+sanitize-git-repo
+kv-store-grpc
+extract-elf
+torch-pipeline-parallelism
+hf-model-inference
+cancel-async-tasks
