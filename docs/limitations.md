@@ -39,7 +39,8 @@
 | 端口 8080 | 两种模式都已被占用：microVM 由运行时自带的服务占用，Instances 由健康检查端点（`adapter/entry.sh`）占用。需要监听 8080 的任务无法原样运行 |
 | capacity provider 的 `idleInstanceTimeout` | 按"实例上没有调用"计时，trial 期间客户端不发调用。该值小于 trial 时长时，实例会被回收，trial 丢失。`bench.py` 在该值小于 trial 超时时拒绝提交 |
 | 控制面限流 | 多个 trial 同时提交时，`ListAgentRuntimes` 等 list API 会被限流。`bench.py` 使用 adaptive 重试 |
-| Instances 下需要 capability 的操作 | `chroot`，以及判分时 dpkg 装包过程中的 `chgrp` 会失败。`build_all.sh` 从 `tests/test.sh` 提取包名并在构建时预装，但并非所有写法都能提取到 |
+| Instances 下需要 capability 的操作 | STANDARD 模式下 `chroot`，以及判分时 dpkg 装包过程中的 `chgrp` 会失败。`build_all.sh` 从 `tests/test.sh` 提取包名并在构建时预装，但并非所有写法都能提取到。PRIVILEGED 模式下这些操作正常（第三轮实测，3 个原先缺 capability 的任务全部通过） |
+| 软件源失效 | 部分任务镜像（bullseye）的 `deb.debian.org` 安全源已删除旧包，构建时 apt 装 curl 返回 404。`adapter/Dockerfile` 在装包失败时改用镜像自带的 `snapshot.debian.org` 注释行再装一次，该设置留在镜像里，判分时的 apt 也用它 |
 | trial 丢失 | 两轮全量运行中出现 3 次（共约 350 个 trial），日志中没有找到原因。由心跳判定为 lost 并记录，重跑即可 |
 | 结果波动 | 同一任务两次运行的 reward 可能不同，比较时应多跑几次 |
 
@@ -62,12 +63,14 @@
 
 - **范围**：Terminal-Bench 2.0 的 89 个任务中没有这类任务（有 2 个任务的 `task.toml` 带 `custom_docker_compose = true`，但 compose 配置已迁入 Dockerfile，按单容器正常运行）。Terminal-Bench-Science 的 70 个任务中有 5 个：`inverse-lithography`、`protein-active-learning`、`longitudinal-clinical-agent`、`noisy-blackbox-optimization`、`tamp-skill-planning`。
 - **这类任务的形态**：除 agent 所在的 `main` 容器外，还有一个或多个 sidecar 服务（如模拟器、评估器、实验装置），agent 只能通过 HTTP 调用，不能读取其实现。部分 sidecar 有状态，例如只允许提交一次。
-- **为什么不支持**：一个 AgentCore 会话只运行一个容器，沙箱内也不能再运行容器（Instances 模式没有 Linux capability）。
+- **为什么不支持**：一个 AgentCore 会话只运行一个容器。STANDARD 模式下沙箱内也不能再运行容器（没有 Linux capability）。PRIVILEGED 模式下可以在沙箱内运行 dockerd 和 compose，这条路尚未实现和实测。
   - 把 sidecar 并入 `main` 容器，agent 就能直接读到它的实现和隐藏参数，评测失去意义。
   - 把 sidecar 放到另一个会话，会话之间没有直接的网络连通，只能经 `InvokeAgentRuntime` 转发。这需要端口适配、名称解析和转发代理，改动了任务的运行环境，风险和维护成本都较高。
 - **如需运行**：在支持 docker compose 的环境中运行这些任务，例如 Harbor 自带的 `docker` 或 `ec2` 环境。
 
 ## Instances 模式的执行环境
+
+本节说明默认的 STANDARD 模式。PRIVILEGED 模式见下一节。
 
 命令以 root（uid 0）执行，但**没有任何 Linux capability**（`CapEff` / `CapBnd` 均为 0），并启用 seccomp（实测）。影响和处理：
 
@@ -76,7 +79,23 @@
 | 判分脚本 `apt-get install` 报 `setgroups` / `seteuid` / `Permission denied` | apt 需要切换到 `_apt` 用户（CAP_SETUID），并写入 `_apt` 所属目录 | `adapter/` 在**构建时**补装 curl 和 ca-certificates；其他包用 `APT_PACKAGES` 追加 |
 | `tar: Cannot change ownership ... Operation not permitted` | root 无 CAP_CHOWN，无法还原归档属主 | 沙箱内设置 `TAR_OPTIONS=--no-same-owner` |
 
-仍然做不到的：改文件属主为其他用户（`chown user`）、切换用户、挂载、改内核参数。依赖这些操作的任务在 Instances 模式下会失败。microVM 模式没有这些限制（实测）。
+仍然做不到的：改文件属主为其他用户（`chown user`）、切换用户、挂载、改内核参数。依赖这些操作的任务在 STANDARD 模式下会失败。microVM 模式没有这些限制（实测）。
+
+## Instances 特权模式（PRIVILEGED）
+
+Runtime 创建时设 `operatingSystemConfiguration.linux.privilegeMode = PRIVILEGED`，本工具的配置项是 `privilege_mode`（见 [modes.md](modes.md)）。实测（us-east-1，c7i.xlarge，2026-11）：
+
+| 项 | STANDARD | PRIVILEGED |
+|---|---|---|
+| `CapEff` | 0 | `000001ffffffffff`（全部） |
+| seccomp | 启用 | `Seccomp: 0` |
+| `apt-get install`、`chown`、`chroot` | 失败 | 正常 |
+| TB2 全量 reward 1（Claude Code + Sonnet 5.5） | 52 / 89 | 66 / 89，89 个全部跑完 |
+
+- 一个 runtime 的模式在创建时固定。`bench.py` 把 `privilege_mode` 放进沙箱名的哈希里，两种模式不会共用 runtime。
+- 沙箱内可以运行 dockerd（多容器任务的前提），未在 TB2 上使用：TB2 没有 compose 任务。dockerd 的数据目录应放在 EBS 卷或根卷上，不要放在 overlay 上。
+- 仍未解决：端口 8080（健康检查占用）、镜像大小配额、Sonnet 5.5 的拒答。
+- **安全风险**：agent 是拥有全部 capability、无 seccomp 的 root。它可以挂载设备、加载内核模块、访问宿主机资源，理论上可以逃逸到 EC2 实例，读到实例角色（capacity provider 的 instance profile）的凭证，执行角色凭证本来就能读到。只在专用账号、专用 capacity provider、最小权限的执行角色和实例角色下使用，不要和其他工作负载共用。
 
 ## 时间开销（实测）
 

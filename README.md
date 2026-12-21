@@ -268,11 +268,11 @@ python scripts/refusals.py runs/hard20-*                                   # 查
 | `runner/bench.py` | 客户端：`submit` / `results` / `cleanup` |
 | `runner/trial.sh` | 沙箱内的 trial 控制脚本 |
 | `runner/install.sh` | 沙箱内的公共安装：Node.js 与 AWS SDK |
-| `runner/harnesses/` | 每个 harness 的 `install.sh` + `agent.sh` + `usage.sh`：`claude-code` / `codex` / `kiro-cli` / `kimi-code` / `qoder-cn` / `codebuddy`；离线包的锁文件在 `<harness>/bundle/<version>/` |
+| `runner/harnesses/` | 每个 harness 的 `install.sh` + `agent.sh` + `usage.sh`：`claude-code` / `claude-code-gateway`（Anthropic 兼容网关，需 `BENCH_GATEWAY_URL`，令牌在 Secrets Manager `BENCH_GATEWAY_SECRET`） / `codex` / `kiro-cli` / `kimi-code` / `qoder-cn` / `codebuddy`；离线包的锁文件在 `<harness>/bundle/<version>/` |
 | `runner/aws.mjs` | 沙箱内 S3 读写与停止会话（凭证来自执行角色） |
 | `runner/batch.py` | 批量运行：一次提交多个任务，限制同时在跑的数量，从 S3 汇总结果 |
 | `adapter/` | 两种模式共用的镜像模板（microVM 只用其 `tools` 阶段） |
-| `scripts/` | 镜像构建（`build_*.sh`）；拉取 TB2（`fetch_tb2.sh`）；运行对比（`run_suite.sh`、`sweep.sh`）；限流重跑（`throttles.py`、`retry_throttled.py`）；出结果（`matrix_report.py`、`compare_runs.py`、`task_matrix.py`、`refusals.py`） |
+| `scripts/` | 镜像构建（`build_*.sh`）；拉取 TB2（`fetch_tb2.sh`）；运行对比（`run_suite.sh`、`sweep.sh`）；限流重跑（`throttles.py`、`retry_throttled.py`）；出结果（`matrix_report.py`、`compare_runs.py`、`task_matrix.py`、`refusals.py`、`trace_stats.py`、`kiro_priv_report.py`、`kiro_trace_stats.py`、`compare_priv.py`）；特权模式整批运行（`run_priv_instances.sh`、`run_tb2_priv.sh`、`queue_runs.sh`）；补收结果与合并重跑（`collect_pending.py`、`cc_gateway_merge.py`）；探测（`probe_fs.py`、`probe_session_reuse.py`）；检查密钥是否泄漏到结果（`scan_secret_leak.py`） |
 | `benchmarks/` | 任务列表、对比矩阵、价格表 |
 | `tasks/` | 示例任务，原样取自 [Terminal-Bench 2.0](https://github.com/laude-institute/terminal-bench-2)（Apache-2.0，见 `tasks/LICENSE`）：`fix-git` / `log-summary-date-ranges` / `openssl-selfsigned-cert` |
 | `iam/` | 执行角色与调用方的权限策略 |

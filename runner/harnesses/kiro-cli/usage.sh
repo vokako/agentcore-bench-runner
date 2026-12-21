@@ -18,12 +18,15 @@ for (const l of lines) {
     for (const m of d.meteringUsage || []) if (m.unit === "credit") { stream += m.value; turns++; }
   }
   const u = d.update || d;
+  // 3.x (v3 engine): effort is the effortLevel config option, not metadata.reasoning.
+  for (const o of u.configOptions || []) if (o.id === "effortLevel" && o.currentValue) effort = o.currentValue;
   if (e.type === "sessionUpdate" && u.content && u.content.type === "text") text += u.content.text || "";
 }
 let trace = 0, events = 0;
 try {
   for (const l of fs.readFileSync("/bench/kiro-metering.log", "utf8").split("\n")) {
-    const m = l.match(/MeteringEvent \{ usage: Some\(([0-9.eE+-]+)\), unit: Some\("credit"\)/);
+    // 2.x: usage: Some(x), unit: Some("credit")   3.x: usage: x, unit: "credit"
+    const m = l.match(/MeteringEvent \{.*?usage: (?:Some\()?([0-9.eE+-]+)\)?, unit: (?:Some\()?"credit"/);
     if (m) { trace += parseFloat(m[1]); events++; }
   }
 } catch {}

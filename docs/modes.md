@@ -36,10 +36,22 @@
 
   模板只做两件事：
   1. 加入 `/opt/bench/busybox` 和 `/opt/bench/entry.sh`，在会话期间保持容器运行并响应 `:8080/ping` 健康检查。任务镜像本身通常没有常驻进程。
-  2. 镜像里缺 curl 时补装 curl 和 ca-certificates。许多任务的 `test.sh` 在判分时 `apt-get install curl`，而运行时没有 Linux capability，apt 无法工作，所以在构建时装好。其他需要预装的包用 `APT_PACKAGES="pkg ..."` 追加。
+  2. 镜像里缺 curl 时补装 curl 和 ca-certificates。许多任务的 `test.sh` 在判分时 `apt-get install curl`，而 STANDARD 模式没有 Linux capability，apt 无法工作，所以在构建时装好。其他需要预装的包用 `APT_PACKAGES="pkg ..."` 追加。软件源失效时改用镜像自带的 `snapshot.debian.org` 源重试。
 
 - 沙箱：`CreateAgentRuntime` + `capacityProviderConfiguration`，运行在你账户的 EC2 上，按 EC2 + EBS 计费。同一镜像的 runtime 被复用。
+- 特权模式：配置里加 `"privilege_mode": "PRIVILEGED"`（默认 `STANDARD`），runtime 创建时带 `operatingSystemConfiguration.linux.privilegeMode`。容器内 root 拥有全部 capability、没有 seccomp，apt、chown、chroot、dockerd 都能用，上面第 2 条的构建时预装不再必需（保留无害）。代价是 agent 能接触宿主机，风险见 [limitations.md](limitations.md#instances-特权模式privileged)。建议给特权模式单独建 capacity provider。
 - 冷启动：每个 trial 的新会话实测约 43 秒（c7i.xlarge），每次都落在一台新启动的 EC2 上；之前的 PoC 中见过约 2 分钟。创建沙箱定义本身约 10 秒，每个镜像一次。
+
+### Instances 的可选配置项
+
+| 配置项 | 作用 |
+|---|---|
+| `privilege_mode` | `STANDARD`（默认）或 `PRIVILEGED`，见上 |
+| `enforce_task_resources` | `true` 时按 `task.toml` 的 `cpus` / `memory_mb` 用 cgroup v2 限制 agent 和判分脚本，与 Harbor 的 Docker 环境一致；判分脚本用镜像自己的环境变量运行。只在 PRIVILEGED 下生效 |
+| `keepalive_s` | `batch.py` 每隔这么多秒在 trial 的会话上发一次空调用，实例不会被判为空闲。capacity provider 的 `idleInstanceTimeout` 只需大于这个间隔，trial 结束后空闲实例更早释放 |
+| `secret_region` | Secrets Manager 不在 `region` 时，沙箱读密钥用的区域 |
+
+`batch.py` 的补充：`--out` 目录下的 `jobs` 文件是同时在跑的 trial 数，运行中可改（例如遇到限流时调低）；`--task-image NAME=TEMPLATE` 和 `--task-config NAME=CONFIG` 给单个任务换镜像或配置（拆分镜像、更大的 capacity provider）。`batch.py` 进程中途退出时，用 `scripts/collect_pending.py` 继续收集还在跑的 trial。
 
 ## 可写空间大的任务
 

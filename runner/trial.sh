@@ -5,6 +5,7 @@
 # Started in the background by `bench.py submit`; configuration comes from /bench/env.
 set -u
 exec >> /bench/trial.log 2>&1
+TASK_PATH=$PATH   # the image's PATH, restored for tests/test.sh (Harbor runs it with the image env)
 . /bench/env
 export PATH=/opt/bench-node/bin:$PATH
 # GNU tar cannot restore archive owners without CAP_CHOWN (Runtime Instances).
@@ -22,6 +23,9 @@ dd if=/dev/zero of=$RESERVE bs=1M count=64 status=none 2>/dev/null || true
 
 free_mb() { df -Pm / 2>/dev/null | awk 'NR==2 {print $4}'; }
 DISK_START=$(free_mb)
+# EC2 instance id (IMDSv2), to see whether trials share machines. Empty when IMDS is not reachable.
+INSTANCE_ID=$(node -e 'const h="http://169.254.169.254/latest/";fetch(h+"api/token",{method:"PUT",headers:{"X-aws-ec2-metadata-token-ttl-seconds":"60"},signal:AbortSignal.timeout(3000)}).then(r=>r.text()).then(t=>fetch(h+"meta-data/instance-id",{headers:{"X-aws-ec2-metadata-token":t},signal:AbortSignal.timeout(3000)})).then(r=>r.text()).then(x=>process.stdout.write(x)).catch(()=>{})' 2>/dev/null)
+BOOT_ID=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)
 T0=$(now); AGENT_EXIT=""; VERIFIER_EXIT=""; REWARD=""; ERROR=""
 
 # Status and summary go to $OUT. It is /bench, or /dev/shm when the root filesystem has
@@ -65,6 +69,8 @@ finish() {
   "agent_exit": ${AGENT_EXIT:-null},
   "verifier_exit": ${VERIFIER_EXIT:-null},
   "error": "$(json_str "$ERROR")",
+  "cgroup": "$(json_str "${CGROUP:-}")",
+  "instance_id": "$(json_str "${INSTANCE_ID:-}")", "boot_id": "$(json_str "${BOOT_ID:-}")",
   "disk_free_mb": {"start": ${DISK_START:-null}, "end": ${DISK_END:-null}},
   "timings_s": {"restore": ${T_RESTORE:-null}, "agent": ${T_AGENT:-null}, "verifier": ${T_VERIFIER:-null}, "total": $((T_END - T0))},
   "finished": "$(date -u +%FT%TZ)"
@@ -110,6 +116,35 @@ if [ -f /etc/bench/restore.list ]; then
   T_RESTORE=$(( $(now) - R0 ))
 fi
 
+CGROUP=""
+# BENCH_HARBOR_SPEC (config "enforce_task_resources"): the Harbor-spec changes below. Off, a trial
+# runs as it did before they existed, so batches started earlier stay comparable.
+if [ "${BENCH_PRIVILEGE_MODE:-}" = PRIVILEGED ] && [ -n "${BENCH_HARBOR_SPEC:-}" ]; then
+  # adapter/Dockerfile pins apt to installed versions for STANDARD mode (no capabilities to
+  # unpack upgrades). With capabilities apt works normally, as in Harbor, so the pin is removed.
+  rm -f /etc/apt/preferences.d/99-bench-keep-installed
+  # Task resource limits, as Harbor's Docker environment sets them (docker --cpus / mem_limit):
+  # this shell, and so the agent and the verifier, go into a cgroup v2 group with cpu.max and
+  # memory.max from task.toml. The processes already in the container's cgroup (health check,
+  # session agent) move to a sibling group first: cgroup v2 only enables controllers for
+  # children of a group that has no processes of its own.
+  if [ -n "${BENCH_CPUS:-}${BENCH_MEMORY_MB:-}" ] && [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    CG=/sys/fs/cgroup
+    echo "cgroup before: $(cat /proc/self/cgroup) procs=$(wc -l < $CG/cgroup.procs) controllers=$(cat $CG/cgroup.controllers)"
+    mount -o remount,rw "$CG" 2>/dev/null || true
+    if mkdir -p "$CG/bench-sys" "$CG/bench-task" 2>/dev/null; then
+      for pid in $(cat "$CG/cgroup.procs"); do echo "$pid" > "$CG/bench-sys/cgroup.procs" 2>/dev/null; done
+      echo "+cpu +memory" > "$CG/cgroup.subtree_control" 2>/dev/null
+      [ -n "${BENCH_CPUS:-}" ] && awk -v c="$BENCH_CPUS" 'BEGIN{printf "%d 100000\n", c*100000}' > "$CG/bench-task/cpu.max"
+      [ -n "${BENCH_MEMORY_MB:-}" ] && echo "$((BENCH_MEMORY_MB * 1024 * 1024))" > "$CG/bench-task/memory.max" \
+        && { echo 0 > "$CG/bench-task/memory.swap.max"; } 2>/dev/null
+      echo $$ > "$CG/bench-task/cgroup.procs" && grep -q bench-task /proc/self/cgroup \
+        && CGROUP="cpu.max=$(cat "$CG/bench-task/cpu.max" 2>/dev/null) memory.max=$(cat "$CG/bench-task/memory.max" 2>/dev/null)"
+    fi
+    echo "cgroup limits: ${CGROUP:-not applied}; after: $(cat /proc/self/cgroup); task PATH: $TASK_PATH"
+  fi
+fi
+
 write_status agent
 mkdir -p /logs/agent /logs/verifier
 cd "$BENCH_WORKDIR" 2>/dev/null || cd /
@@ -136,7 +171,13 @@ if node /opt/bench/aws.mjs get "$BENCH_INPUT_PREFIX/tests.tgz" /bench/tests.tgz;
   mkdir -p /tests && tar -xzf /bench/tests.tgz -C /tests
   cd "$BENCH_WORKDIR" 2>/dev/null || cd /
   V0=$(now)
-  timeout "$BENCH_VERIFIER_TIMEOUT" bash /tests/test.sh > /bench/verifier.log 2>&1
+  # The image's own environment, without the runner's additions (PATH, TAR_OPTIONS, BENCH_*).
+  if [ -n "${BENCH_HARBOR_SPEC:-}" ]; then
+    UNSET=$(compgen -e | grep -E '^(BENCH_|TAR_OPTIONS$)' | sed 's/^/-u /')
+    timeout "$BENCH_VERIFIER_TIMEOUT" env $UNSET PATH="$TASK_PATH" bash /tests/test.sh > /bench/verifier.log 2>&1
+  else
+    timeout "$BENCH_VERIFIER_TIMEOUT" bash /tests/test.sh > /bench/verifier.log 2>&1
+  fi
   VERIFIER_EXIT=$?; T_VERIFIER=$(( $(now) - V0 ))
 else
   ERROR="${ERROR:+$ERROR; }could not fetch tests"
